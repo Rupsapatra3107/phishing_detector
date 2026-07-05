@@ -1,0 +1,120 @@
+"""
+Train Random Forest and SVM classifiers on URL features and pick the
+better-performing model (by F1) for deployment.
+
+Expects a CSV with columns: url, label   (label: 1 = phishing, 0 = legitimate)
+If no dataset is present, generates a small synthetic one so the script
+runs end-to-end out of the box.
+"""
+import argparse
+import json
+import os
+import joblib
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.svm import SVC
+from sklearn.model_selection import train_test_split, GridSearchCV
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import accuracy_score, f1_score, classification_report
+
+from feature_extraction import extract_features
+
+
+def build_synthetic_dataset(n=2000, seed=42):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for i in range(n):
+        is_phish = rng.random() < 0.5
+        if is_phish:
+            domain = f"login-verify-{rng.integers(1000,9999)}.tk"
+            url = f"http://{domain}/secure/account/confirm?id={rng.integers(1,999)}"
+        else:
+            domain = f"shop{rng.integers(1,999)}.com"
+            url = f"https://www.{domain}/products/item-{rng.integers(1,999)}"
+        rows.append({"url": url, "label": int(is_phish)})
+    return pd.DataFrame(rows)
+
+
+def featurize(df: pd.DataFrame) -> pd.DataFrame:
+    feats = df["url"].apply(extract_features).apply(pd.Series)
+    feats["label"] = df["label"].values
+    return feats
+
+
+def main(data_path: str, out_dir: str):
+    os.makedirs(out_dir, exist_ok=True)
+
+    if data_path and os.path.exists(data_path):
+        df = pd.read_csv(data_path)
+    else:
+        print("No dataset found — generating synthetic data for demo purposes.")
+        df = build_synthetic_dataset()
+
+    feats = featurize(df)
+    X = feats.drop(columns=["label"])
+    y = feats["label"]
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42, stratify=y
+    )
+
+    scaler = StandardScaler()
+    X_train_scaled = scaler.fit_transform(X_train)
+    X_test_scaled = scaler.transform(X_test)
+
+    # Random Forest with a small grid search
+    rf_grid = {
+        "n_estimators": [100, 200],
+        "max_depth": [None, 10, 20],
+        "min_samples_split": [2, 5],
+    }
+    rf = GridSearchCV(RandomForestClassifier(random_state=42), rf_grid, cv=5, scoring="f1")
+    rf.fit(X_train, y_train)
+    rf_best = rf.best_estimator_
+    rf_pred = rf_best.predict(X_test)
+
+    # SVM on scaled features
+    svm_grid = {"C": [1, 10], "kernel": ["rbf", "linear"], "gamma": ["scale", "auto"]}
+    svm = GridSearchCV(SVC(probability=True, random_state=42), svm_grid, cv=5, scoring="f1")
+    svm.fit(X_train_scaled, y_train)
+    svm_best = svm.best_estimator_
+    svm_pred = svm_best.predict(X_test_scaled)
+
+    results = {
+        "random_forest": {
+            "accuracy": accuracy_score(y_test, rf_pred),
+            "f1": f1_score(y_test, rf_pred),
+            "best_params": rf.best_params_,
+        },
+        "svm": {
+            "accuracy": accuracy_score(y_test, svm_pred),
+            "f1": f1_score(y_test, svm_pred),
+            "best_params": svm.best_params_,
+        },
+    }
+
+    print(json.dumps(results, indent=2))
+    print("\nRandom Forest report:\n", classification_report(y_test, rf_pred))
+    print("\nSVM report:\n", classification_report(y_test, svm_pred))
+
+    # Deploy the better model of the two by F1
+    best_name = "random_forest" if results["random_forest"]["f1"] >= results["svm"]["f1"] else "svm"
+    best_model = rf_best if best_name == "random_forest" else svm_best
+
+    joblib.dump(best_model, os.path.join(out_dir, "model.joblib"))
+    joblib.dump(scaler, os.path.join(out_dir, "scaler.joblib"))
+    joblib.dump(list(X.columns), os.path.join(out_dir, "feature_columns.joblib"))
+
+    with open(os.path.join(out_dir, "metrics.json"), "w") as f:
+        json.dump({"selected_model": best_name, "results": results}, f, indent=2)
+
+    print(f"\nSelected model: {best_name} — saved to {out_dir}/model.joblib")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--data", default="data/urls.csv", help="Path to CSV with url,label columns")
+    parser.add_argument("--out", default="artifacts", help="Output directory for trained model")
+    args = parser.parse_args()
+    main(args.data, args.out)
