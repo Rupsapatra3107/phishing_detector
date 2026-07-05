@@ -1,6 +1,3 @@
-# phishing_detector
-# Phishing Website Detector
-
 End-to-end ML pipeline that classifies URLs as phishing or legitimate.
 
 ## Features
